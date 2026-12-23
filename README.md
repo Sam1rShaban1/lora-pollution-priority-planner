@@ -46,6 +46,43 @@ Outputs (in `outputs/`): candidate list with priority values, reliability & SF m
 and a `deployment_report.json` comparing priority-weighted NSGA-II, uniform NSGA-II, and
 greedy set-cover placements (coverage, hotspot coverage, average SF).
 
+## Use it as a library
+
+`aqlora.prior` (exposure prior, hotspot probability) and `aqlora.joint` (joint sensor and
+gateway placement) work on arrays and geometries. They read no files and need only
+NumPy, pandas, SciPy, Shapely and pymoo.
+
+```bash
+pip install .            # library core
+pip install ".[all]"     # everything the pipeline and figures need
+```
+
+Smaller extras are `geo` (rasters, vector files, open-data download), `weather` (the XGBoost
+PM2.5 model) and `plots`. Up to version 1.2 a plain `pip install .` installed everything.
+
+```python
+from aqlora import joint, prior
+
+# Coordinates and geometries in one metric CRS.
+layers = prior.Layers(roads=roads, industrial=industrial, foliage=foliage, building_xy=xy)
+model = prior.fit_prior(prior.raw_features(gx, gy, layers, elevation=ge, slope=gs))
+sites = model.normalise(prior.raw_features(sx, sy, layers, elevation=se, slope=ss))
+values, unit = prior.levels(model, sites)          # "index", or "ug/m3" given a station
+hot = prior.robustness(model, sites)["hot_prob"]
+
+data = joint.build_joint_data(ids, lat, lon, values, mean_rssi=rssi, hotspot_prob=hot,
+                              gateway_ok=can_host_gateway, locked_sensors=already_deployed)
+ctx = joint.make_context(data, delta=0.0)
+plan = joint.optimize(ctx, m=15, k=5)
+print(joint.describe(ctx, plan["S"], plan["G"]))
+```
+
+- **No station, no µg/m³.** Without a reference station the prior is a relative index.
+- **Missing layers** give a zero term, listed in `model.warnings`.
+- **Site roles.** `sensor_ok` / `gateway_ok` limit which sites can host what. Locked sites are in
+  every plan and count towards M or K.
+- **Link matrices** are `[sensor, gateway]` and may be asymmetric. NaN means no link.
+
 ## Notebook parity (canonical experiments)
 
 The two notebooks used for the paper are committed verbatim in `notebooks/`:

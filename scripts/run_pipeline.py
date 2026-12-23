@@ -136,6 +136,7 @@ def run_joint_stage(cfg, args):
         reliability_threshold=cfg.reliability_threshold,
         shadowing_sigma_db=cfg.shadowing_sigma_db,
         sf_penalty=cfg.sf_penalty,
+        sens=cfg.sens_dbm,
         hotspot_quantile=cfg.hotspot_quantile,
         hotspot_gamma=cfg.gamma,
         geo_weight=cfg.geo_weight,
