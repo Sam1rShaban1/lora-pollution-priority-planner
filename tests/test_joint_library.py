@@ -1,4 +1,6 @@
 """The joint optimizer used as a library: arrays, site roles, locked sites."""
+import itertools
+
 import numpy as np
 import pytest
 
@@ -171,3 +173,80 @@ def test_bad_inputs_are_rejected():
         city(pm=np.full(N, np.nan))
     with pytest.raises(ValueError, match="boolean"):
         city(sensor_ok=np.arange(N))
+
+
+# --------------------------------------------------- gateways with signal to spare
+def weakest(ctx, S, G, rows=None):
+    level = ctx["MEAN_RSSI"][np.ix_(np.flatnonzero(S), np.flatnonzero(G))].max(axis=1)
+    return level[rows].min() if rows is not None else level.min()
+
+
+def objectives(ctx, S, G):
+    return joint.evaluate_batch(ctx, S[None, :], G[None, :])[0][0]
+
+
+def test_stronger_gateways_are_the_best_there_are():
+    """Against every possible pair of gateways, under the same rules."""
+    gained = []
+    for seed in range(8):
+        ctx = joint.make_context(city(seed), delta=28)     # most sensors connect
+        S, G = joint.random_plan(joint.search_space(ctx, 8, 2),
+                                 np.random.default_rng(seed))
+        before = objectives(ctx, S, G)
+        s = np.flatnonzero(S)
+        on = ctx["ROK_NP"][np.ix_(s, np.flatnonzero(G))].any(axis=1)
+        assert on.sum() >= 5
+        options = []
+        for pair in itertools.combinations(np.flatnonzero(~S), 2):
+            g = mask(*pair)
+            sf = objectives(ctx, S, g)[2]
+            if (ctx["ROK_NP"][np.ix_(s, pair)].any(axis=1)[on].all()
+                    and sf <= before[2] + 1e-6):
+                options.append((weakest(ctx, S, g, on), -sf))
+        got = joint.strengthen_gateways(ctx, S, G)
+        level, sf = max(options)
+        assert weakest(ctx, S, got, on) == level
+        assert objectives(ctx, S, got)[2] == pytest.approx(-sf, abs=1e-5)
+        gained.append(level - weakest(ctx, S, G, on))
+    assert min(gained) >= 0 and np.median(gained) > 2
+
+
+@pytest.mark.parametrize("allow", [False, True])
+def test_stronger_gateways_cost_nothing_and_respect_the_rules(allow):
+    data = city(gateway_ok=mask(*range(8, 30)), locked_gateways=mask(9))
+    for seed in range(5):
+        ctx, res = search(data, seed=seed, allow_colocation=allow)
+        S, G = res["S"], res["G"]
+        got = joint.strengthen_gateways(ctx, S, G, allow)
+        assert got.sum() == G.sum() and got[9] and not got[:8].any()
+        assert allow or not (S & got).any()
+        old, new = objectives(ctx, S, G), objectives(ctx, S, got)
+        assert (new <= old + 1e-5).all() and new[1] == old[1]
+        if not allow:
+            assert weakest(ctx, S, got) >= weakest(ctx, S, G)
+        again = joint.strengthen_gateways(ctx, S, got, allow)
+        assert (joint.evaluate_batch(ctx, S[None], again[None])[0][0]
+                == pytest.approx(new, abs=1e-5))
+
+
+def test_a_sensor_out_of_reach_does_not_hold_the_others_back():
+    data = city()
+    data["MEAN_RSSI"][3, :] = np.nan
+    ctx = joint.make_context(data, delta=25)
+    S, G = mask(3, 5, 7, 11, 13), mask(0, 1)
+    others = np.array([False, True, True, True, True])
+    on = ctx["ROK_NP"][np.ix_(np.flatnonzero(S), [0, 1])].any(axis=1)
+    assert (on == others).all()
+    got = joint.strengthen_gateways(ctx, S, G)
+    assert weakest(ctx, S, got, others) > weakest(ctx, S, G, others)
+
+    data["MEAN_RSSI"][:] = np.nan
+    ctx = joint.make_context(data)
+    assert (joint.strengthen_gateways(ctx, S, G) == G).all()
+
+
+def test_stronger_gateways_need_signal_levels():
+    rel = np.ones((N, N))
+    ctx = joint.make_context(city(mean_rssi=None, reliability=rel, mean_sf=7 * rel))
+    with pytest.raises(ValueError, match="mean-RSSI"):
+        joint.strengthen_gateways(ctx, mask(1, 2), mask(3))

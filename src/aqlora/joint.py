@@ -28,6 +28,8 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.sparse import coo_matrix
 from scipy.special import ndtr
 
 from pymoo.algorithms.moo.nsga2 import NSGA2
@@ -615,6 +617,90 @@ def optimize(ctx: dict, m: int, k: int, seed: int = 42,
     n = ctx["N"]
     return dict(S=X[best, :n], G=X[best, n:], X=X, F=F, best=best,
                 cb=cb.data, M=m, K=k, delta=ctx["delta"], wmax=wmax)
+
+
+# ---------------------------------------------------------------------------
+# Gateway sites with the most signal to spare (not part of the notebook)
+# ---------------------------------------------------------------------------
+def _cheapest_gateways(cost, usable, k, lock, node_limit):
+    """K columns that minimize the summed cost of each row's best column.
+
+    Only ``usable`` row/column pairs may be used.  None when no K columns serve
+    every row.  A p-median problem, solved exactly.
+    """
+    m, n = cost.shape
+    row, col = np.nonzero(usable)
+    links, one = len(row), np.arange(len(row))
+    serve = coo_matrix((np.ones(links), (row, one)), shape=(m, links + n))
+    opened = coo_matrix((np.r_[np.ones(links), -np.ones(links)],
+                         (np.r_[one, one], np.r_[one, links + col])),
+                        shape=(links, links + n))
+    count = coo_matrix((np.ones(n), (np.zeros(n, int), links + np.arange(n))),
+                       shape=(1, links + n))
+    res = milp(
+        np.r_[cost[row, col], np.zeros(n)],
+        constraints=[LinearConstraint(serve.tocsr(), 1, 1),
+                     LinearConstraint(opened.tocsr(), -np.inf, 0),
+                     LinearConstraint(count.tocsr(), k, k)],
+        integrality=np.r_[np.zeros(links), np.ones(n)],
+        bounds=Bounds(np.r_[np.zeros(links), lock.astype(float)], 1),
+        options={"node_limit": node_limit, "mip_rel_gap": 0.0})
+    return None if res.x is None else res.x[links:] > 0.5
+
+
+def strengthen_gateways(ctx: dict, S: np.ndarray, G: np.ndarray,
+                        allow_colocation: bool = False,
+                        node_limit: int = 2000) -> np.ndarray:
+    """Other gateway sites for the same sensors, with more signal to spare.
+
+    ``optimize`` counts a link as reliable or not, and the mean SF is at its
+    floor for many gateway sets.  Between those the search has no preference,
+    although one can leave a sensor 1 dB from failing and another 15 dB.  This
+    step keeps the sensors and the number of gateways, and makes the weakest
+    link as strong as possible; among equals it takes the lowest mean SF.
+
+    No objective gets worse: every connected sensor stays connected, the
+    sensors do not move, and the mean SF does not rise.  Roles and locked
+    gateways are respected.  Needs the mean-RSSI matrix.
+
+    ``node_limit`` bounds the exact search per step.  It is a count and not a
+    time, so that the result does not depend on the machine.
+    """
+    if not ctx["HAVE_RSSI"]:
+        raise ValueError("strengthen_gateways needs the mean-RSSI matrix.")
+    S, G = np.asarray(S, bool), np.asarray(G, bool)
+    sites = ctx["GATEWAY_OK"] if allow_colocation else ctx["GATEWAY_OK"] & ~S
+    s_idx, g_idx = np.flatnonzero(S), np.flatnonzero(sites | G)
+    level = np.nan_to_num(ctx["MEAN_RSSI"][np.ix_(s_idx, g_idx)], nan=-np.inf)
+    level[s_idx[:, None] == g_idx[None, :]] = np.inf     # on the same mast
+    cost = ctx["FEFF_NP"][np.ix_(s_idx, g_idx)].astype(float) - 7.0
+    reliable = ctx["ROK_NP"][np.ix_(s_idx, g_idx)]
+    now, lock = G[g_idx], ctx["GATEWAY_LOCK"][g_idx]
+    connected = reliable[:, now].any(axis=1)
+    if not connected.any():
+        return G.copy()
+
+    # The largest level that K sites can give every connected sensor, without
+    # raising the mean SF.  Both get harder as the level rises, so bisect.
+    limit = cost[:, now].min(axis=1).sum() + 1e-6
+    weakest = level[np.ix_(connected, now)].max(axis=1).min()
+    steps = np.unique(level[connected])
+    steps = steps[(steps >= weakest)
+                  & (steps <= level[connected].max(axis=1).min())]
+    best, lo, hi = now, 0, len(steps) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        picked = _cheapest_gateways(
+            cost, ~connected[:, None] | (level >= steps[mid]), int(G.sum()),
+            lock, node_limit)
+        if (picked is not None
+                and cost[:, picked].min(axis=1).sum() <= limit):
+            best, lo = picked, mid + 1
+        else:
+            hi = mid - 1
+    out = np.zeros_like(G)
+    out[g_idx[best]] = True
+    return out
 
 
 # ---------------------------------------------------------------------------

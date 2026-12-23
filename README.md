@@ -74,13 +74,17 @@ data = joint.build_joint_data(ids, lat, lon, values, mean_rssi=rssi, hotspot_pro
                               gateway_ok=can_host_gateway, locked_sensors=already_deployed)
 ctx = joint.make_context(data, delta=0.0)
 plan = joint.optimize(ctx, m=15, k=5)
-print(joint.describe(ctx, plan["S"], plan["G"]))
+gateways = joint.strengthen_gateways(ctx, plan["S"], plan["G"])   # optional, not in the paper
+print(joint.describe(ctx, plan["S"], gateways))
 ```
 
 - **No station, no µg/m³.** Without a reference station the prior is a relative index.
 - **Missing layers** give a zero term, listed in `model.warnings`.
 - **Site roles.** `sensor_ok` / `gateway_ok` limit which sites can host what. Locked sites are in
   every plan and count towards M or K.
+- **Signal to spare.** The search only asks whether a link is reliable. `strengthen_gateways` keeps
+  the sensors and picks, exactly, the gateway sites with the strongest weakest link. No objective
+  gets worse.
 - **Link matrices** are `[sensor, gateway]` and may be asymmetric. NaN means no link.
 
 ## Notebook parity (canonical experiments)
