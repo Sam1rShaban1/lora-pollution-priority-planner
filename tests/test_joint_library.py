@@ -250,3 +250,58 @@ def test_stronger_gateways_need_signal_levels():
     ctx = joint.make_context(city(mean_rssi=None, reliability=rel, mean_sf=7 * rel))
     with pytest.raises(ValueError, match="mean-RSSI"):
         joint.strengthen_gateways(ctx, mask(1, 2), mask(3))
+
+
+# ---------------------------------------------------------------- measured links
+def measured(**levels):
+    """A matrix with a few measured links, e.g. ``s2g5=-120``."""
+    out = np.full((N, N), np.nan)
+    for name, level in levels.items():
+        s, g = name[1:].split("g")
+        out[int(s), int(g)] = level
+    return out
+
+
+def test_a_measured_link_needs_no_safety_margin():
+    data = city(measured_rssi=measured(s2g5=-120.0, s3g5=-135.0))
+    plain, ctx = joint.make_context(city(), -60), joint.make_context(data, -60)
+    # 17 dB above the SF12 limit is plenty for a known link, 2 dB is not
+    assert ctx["R"][2, 5] > 0.999 and ctx["ROK_NP"][2, 5]
+    assert not ctx["ROK_NP"][3, 5] and 0.5 < ctx["R"][3, 5] < 0.9
+    others = np.ones((N, N), bool)
+    others[2, 5] = others[3, 5] = False
+    assert (ctx["R"] == plain["R"])[others].all()
+    assert (ctx["FEFF_NP"] == plain["FEFF_NP"])[others].all()
+    # and it survives a change of the radio-model offset
+    assert joint.with_offset(ctx, -90)["R"][2, 5] == ctx["R"][2, 5]
+
+
+def test_spare_signal_agrees_with_what_counts_as_reliable():
+    data = city(measured_rssi=measured(s2g5=-120.0, s3g5=-135.0, s4g6=-127.0))
+    ctx = joint.make_context(data, -25)
+    off = ~np.eye(N, dtype=bool)
+    assert ((joint.link_spare_db(ctx) > 0) == ctx["ROK_NP"])[off].all()
+    assert 0 < ctx["ROK_NP"][off].mean() < 1
+
+
+def test_gateways_are_strengthened_by_spare_signal_not_level():
+    """A measured link can be weaker than a predicted one and still safer."""
+    rssi = np.full((N, N), np.nan)
+    rssi[0, [1, 2]] = -113.0, -108.0
+    known = np.full((N, N), np.nan)
+    known[0, 1] = -113.0
+    S, G = mask(0), mask(2)
+    ctx = joint.make_context(city(mean_rssi=rssi, measured_rssi=known), sf_penalty=13)
+    assert joint.link_spare_db(ctx)[0, 1] > joint.link_spare_db(ctx)[0, 2] > 0
+    got = joint.strengthen_gateways(ctx, S, G)
+    ctx_plain = joint.make_context(city(mean_rssi=rssi))
+    assert joint.strengthen_gateways(ctx_plain, S, G)[2]
+    assert got[1] and got.sum() == 1
+
+
+def test_measured_links_are_checked():
+    with pytest.raises(ValueError, match="needs mean_rssi"):
+        rel = np.ones((N, N))
+        city(mean_rssi=None, reliability=rel, mean_sf=7 * rel, measured_rssi=rel)
+    with pytest.raises(ValueError, match="must be > 0"):
+        city(measured_rssi=measured(), measured_sigma_db=0)

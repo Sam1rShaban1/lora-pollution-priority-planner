@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.sparse import coo_matrix
-from scipy.special import ndtr
+from scipy.special import ndtr, ndtri
 
 from pymoo.algorithms.moo.nsga2 import NSGA2
 from pymoo.core.callback import Callback
@@ -118,6 +118,7 @@ def build_joint_data(node_ids, lat, lon, pm, mean_rssi=None,
                      hotspot_gamma: float = 4.0, geo_weight: float = 0.7,
                      sensor_ok=None, gateway_ok=None,
                      locked_sensors=None, locked_gateways=None,
+                     measured_rssi=None, measured_sigma_db: float = 4.0,
                      pm_name: str = "predicted_pm") -> dict:
     """Build the optimizer's inputs from arrays, one entry per site.
 
@@ -128,6 +129,11 @@ def build_joint_data(node_ids, lat, lon, pm, mean_rssi=None,
     ``sensor_ok``/``gateway_ok`` say which sites can host each role, and
     ``locked_sensors``/``locked_gateways`` which must be in every plan.  A
     locked site counts as able to host its role, and towards M or K.
+
+    ``measured_rssi`` holds the mean level of links that exist and have been
+    measured, NaN elsewhere.  They replace ``mean_rssi`` for those pairs.  The
+    radio-model offset does not apply to them, and only their own variation in
+    time, ``measured_sigma_db``, is left of the shadowing.
 
     Sites that can only host a gateway are infrastructure, not places to
     monitor: they are left out of the hotspot quantile and of the
@@ -155,6 +161,11 @@ def build_joint_data(node_ids, lat, lon, pm, mean_rssi=None,
     lat, lon = vector(lat, "lat"), vector(lon, "lon")
     pm = vector(pm, "pm")
     mean_rssi = matrix(mean_rssi, "mean_rssi", np.float64)
+    measured = matrix(measured_rssi, "measured_rssi", np.float64)
+    if measured is not None and mean_rssi is None:
+        raise ValueError("measured_rssi needs mean_rssi for the other links.")
+    if measured is not None and measured_sigma_db <= 0:
+        raise ValueError("measured_sigma_db must be > 0.")
     r_raw = matrix(reliability, "reliability", np.float32)
     f_raw = matrix(mean_sf, "mean_sf", np.float32)
     if (r_raw is None) != (f_raw is None):
@@ -195,6 +206,7 @@ def build_joint_data(node_ids, lat, lon, pm, mean_rssi=None,
         PM=pm, PM_NAME=pm_name, LAT=lat, LON=lon,
         PM_Q=pm_q, IS_HOT=is_hot, W_NP=w_np, DGEO=dgeo, D_NP=d_np,
         HAVE_RSSI=mean_rssi is not None, MEAN_RSSI=mean_rssi,
+        MEASURED_RSSI=measured, measured_sigma_db=float(measured_sigma_db),
         SENSOR_OK=s_ok, GATEWAY_OK=g_ok, SENSOR_LOCK=s_lock,
         GATEWAY_LOCK=g_lock,
         hotspot_quantile=hotspot_quantile, hotspot_gamma=hotspot_gamma,
@@ -283,6 +295,11 @@ def make_context(data: dict, delta: float = 0.0,
     if data["HAVE_RSSI"]:
         R, F = closed_form_rf(data["MEAN_RSSI"], delta, shadowing_sigma_db,
                               sens)
+        if data.get("MEASURED_RSSI") is not None:
+            known = np.isfinite(data["MEASURED_RSSI"])
+            R_m, F_m = closed_form_rf(data["MEASURED_RSSI"], 0.0,
+                                      data["measured_sigma_db"], sens)
+            R, F = np.where(known, R_m, R), np.where(known, F_m, F)
     elif abs(delta) < 1e-9:
         R, F = data["R_RAW"].copy(), data["F_RAW"].copy()
     else:
@@ -320,6 +337,25 @@ def with_offset(ctx: dict, delta: float) -> dict:
     return make_context(ctx, delta, ctx["reliability_threshold"],
                         ctx["shadowing_sigma_db"], ctx["sf_penalty"],
                         use_gpu=ctx["use_gpu"], sens=ctx["sens"])
+
+
+def link_spare_db(ctx: dict) -> np.ndarray:
+    """How far each link is above the level a reliable link needs, in dB.
+
+    Negative means unreliable and NaN that there is no link.  Predicted links
+    have the radio-model offset taken off first, measured ones do not.
+    """
+    if not ctx["HAVE_RSSI"]:
+        raise ValueError("link_spare_db needs the mean-RSSI matrix.")
+    z = ndtri(ctx["reliability_threshold"])
+    lowest = min(ctx["sens"].values())
+    spare = (ctx["MEAN_RSSI"] + ctx["delta"]
+             - (lowest + z * ctx["shadowing_sigma_db"]))
+    measured = ctx.get("MEASURED_RSSI")
+    if measured is None:
+        return spare
+    return np.where(np.isfinite(measured),
+                    measured - (lowest + z * ctx["measured_sigma_db"]), spare)
 
 
 def ideal_weight(ctx: dict, m: int) -> float:
@@ -671,7 +707,11 @@ def strengthen_gateways(ctx: dict, S: np.ndarray, G: np.ndarray,
     S, G = np.asarray(S, bool), np.asarray(G, bool)
     sites = ctx["GATEWAY_OK"] if allow_colocation else ctx["GATEWAY_OK"] & ~S
     s_idx, g_idx = np.flatnonzero(S), np.flatnonzero(sites | G)
-    level = np.nan_to_num(ctx["MEAN_RSSI"][np.ix_(s_idx, g_idx)], nan=-np.inf)
+    # Measured and predicted levels are only comparable by what they leave to
+    # spare; without measured ones the plain level orders the links the same.
+    level = (ctx["MEAN_RSSI"] if ctx.get("MEASURED_RSSI") is None
+             else link_spare_db(ctx))
+    level = np.nan_to_num(level[np.ix_(s_idx, g_idx)], nan=-np.inf)
     level[s_idx[:, None] == g_idx[None, :]] = np.inf     # on the same mast
     cost = ctx["FEFF_NP"][np.ix_(s_idx, g_idx)].astype(float) - 7.0
     reliable = ctx["ROK_NP"][np.ix_(s_idx, g_idx)]

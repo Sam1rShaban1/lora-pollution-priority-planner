@@ -48,8 +48,8 @@ greedy set-cover placements (coverage, hotspot coverage, average SF).
 
 ## Use it as a library
 
-`aqlora.prior` (exposure prior, hotspot probability) and `aqlora.joint` (joint sensor and
-gateway placement) work on arrays and geometries. They read no files and need only
+`aqlora.prior` (exposure prior, hotspot probability), `aqlora.joint` (joint sensor and
+gateway placement) and `aqlora.refit` (checking the prior against deployed sensors) work on arrays and geometries. They read no files and need only
 NumPy, pandas, SciPy, Shapely and pymoo.
 
 ```bash
@@ -86,6 +86,23 @@ print(joint.describe(ctx, plan["S"], gateways))
   the sensors and picks, exactly, the gateway sites with the strongest weakest link. No objective
   gets worse.
 - **Link matrices** are `[sensor, gateway]` and may be asymmetric. NaN means no link.
+- **Measured links.** `measured_rssi` replaces the prediction for links that exist. They get no
+  radio-model offset, and only their own variation in time instead of the full shadowing.
+
+Once sensors are deployed, `aqlora.refit` checks the prior against them:
+
+```python
+from aqlora import refit
+
+effect, days = refit.site_effects(daily)           # daily[site, day] in µg/m³, NaN = no data
+result = refit.check_refit(model, sites, effect)   # the sites with an effect
+result["accepted"], result["params"]
+```
+
+It compares the sensors with each other on the same days, so season and weather cancel out. The
+nine parameters are pulled towards their published values, and the refit is accepted only if it
+predicts left-out sites better than chance would explain. Use values that were corrected against
+a reference station. This step is not part of the paper.
 
 ## Notebook parity (canonical experiments)
 
