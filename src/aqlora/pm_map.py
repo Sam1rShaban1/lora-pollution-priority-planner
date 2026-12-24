@@ -2,7 +2,9 @@
 
 The notebook is the reference implementation.  This module keeps the same
 units audit, weather model, spatial corrections, station anchoring,
-robustness draws, output columns and summary structure.  Heavy geospatial
+robustness draws, output columns and summary structure.  The spatial model
+itself lives in ``prior.py``; this module does the file handling, reporting and
+figures around it.  Heavy geospatial
 dependencies are imported lazily so the rest of the package can be used
 without rasterio/geopandas installed.
 """
@@ -17,6 +19,8 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+
+from . import prior as prior_lib
 
 
 AQI_TABLES = {
@@ -52,19 +56,6 @@ def aqi_to_pm25(aqi, table):
         out[m] = clo + (aqi[m] - ilo) * (chi - clo) / (ihi - ilo)
     out[aqi > table[-1][1]] = table[-1][3]
     return out
-
-
-def nearest_dist(x, y, gdf_layer):
-    from shapely import STRtree
-    import shapely
-
-    g = gdf_layer[gdf_layer.geometry.notna() & ~gdf_layer.geometry.is_empty]
-    tree = STRtree(list(g.geometry))
-    pts = shapely.points(np.asarray(x, float), np.asarray(y, float))
-    idx, dist = tree.query_nearest(pts, return_distance=True, all_matches=False)
-    d = np.full(len(pts), np.nan)
-    d[idx[0]] = dist
-    return d
 
 
 def sample_raster(path, x, y, xy_crs):
@@ -317,6 +308,15 @@ def load_layer(path, utm):
     return gdf.to_crs(utm)
 
 
+def prior_params(cfg) -> prior_lib.PriorParams:
+    """The nine prior parameters from the configuration's signed fractions."""
+    f, d = cfg.frac, cfg.decay_m
+    return prior_lib.PriorParams(
+        a_road=f["road"], a_ind=f["ind"], a_dens=f["dens"],
+        a_elev=abs(f["elev"]), a_slope=abs(f["slope"]), a_fol=abs(f["fol"]),
+        l_road=d["road"], l_ind=d["ind"], l_fol=d["fol"])
+
+
 def build_surface(cfg):
     """Build the geospatial grid and candidate PM values.
 
@@ -326,7 +326,6 @@ def build_surface(cfg):
     import rasterio
     import shapely
     from pyproj import Transformer
-    from scipy.spatial import cKDTree
     from shapely.geometry import box
 
     with rasterio.open(cfg.dem_path) as src:
@@ -344,7 +343,10 @@ def build_surface(cfg):
           f"buildings {len(buildings)}, foliage {len(foliage)}")
 
     bc = buildings.geometry.centroid
-    bld_tree = cKDTree(np.c_[bc.x.values, bc.y.values])
+    layers = prior_lib.Layers(
+        roads=roads.geometry, industrial=industrial.geometry,
+        foliage=foliage.geometry,
+        building_xy=np.c_[bc.x.values, bc.y.values])
     to_utm = Transformer.from_crs("EPSG:4326", utm, always_xy=True)
 
     def raw_features(x, y):
@@ -353,15 +355,8 @@ def build_surface(cfg):
         elev[elev <= 0] = np.nan
         slope = sample_raster(cfg.slope_path, x, y, utm)
         slope[slope < 0] = np.nan
-        return {
-            "d_road": nearest_dist(x, y, roads),
-            "d_ind": nearest_dist(x, y, industrial),
-            "d_fol": nearest_dist(x, y, foliage),
-            "dens": bld_tree.query_ball_point(
-                np.c_[x, y], r=cfg.density_radius_m,
-                return_length=True).astype(float),
-            "elev": elev, "slope": slope,
-        }
+        return prior_lib.raw_features(x, y, layers, elev, slope,
+                                      cfg.density_radius_m)
 
     lon_min, lat_min, lon_max, lat_max = cfg.city_bbox
     lat0 = 0.5 * (lat_min + lat_max)
@@ -379,62 +374,19 @@ def build_surface(cfg):
     raw_g = raw_features(xg[inside], yg[inside])
     print("Grid features computed.")
 
-    def _range(a):
-        a = a[np.isfinite(a)]
-        return ((np.percentile(a, 1), np.percentile(a, 99))
-                if cfg.robust_norm else (a.min(), a.max()))
-
-    norms = {
-        "elev": _range(raw_g["elev"]), "slope": _range(raw_g["slope"]),
-        "dens": (0.0, (np.percentile(raw_g["dens"], 99)
-                       if cfg.robust_norm else raw_g["dens"].max())),
-    }
-
-    def _nz(v, lo, hi):
-        return np.clip((v - lo) / (hi - lo + 1e-9), 0.0, 1.0)
-
-    fill = {k: float(np.nanmedian(_nz(raw_g[k], *norms[k])))
-            for k in norms}
+    prior = prior_lib.fit_prior(
+        raw_g, prior_params(cfg), cfg.robust_norm, cfg.amplitude_scale)
+    for message in prior.warnings:
+        print("WARNING:", message)
     print("Normalization ranges:",
-          {k: tuple(round(float(x), 2) for x in v) for k, v in norms.items()})
-
-    def normalise(raw):
-        fn = {"d_road": raw["d_road"], "d_ind": raw["d_ind"],
-              "d_fol": raw["d_fol"]}
-        for k in norms:
-            z = _nz(raw[k], *norms[k])
-            fn[k] = np.where(np.isnan(z), fill[k], z)
-        return fn
-
-    param_names = ["a_road", "a_ind", "a_dens", "a_elev", "a_slope", "a_fol",
-                   "l_road", "l_ind", "l_fol"]
-    base_vec = np.array([
-        cfg.frac["road"], cfg.frac["ind"], cfg.frac["dens"],
-        abs(cfg.frac["elev"]), abs(cfg.frac["slope"]), abs(cfg.frac["fol"]),
-        cfg.decay_m["road"], cfg.decay_m["ind"], cfg.decay_m["fol"],
-    ])
-
-    def terms_from(fn, vec=base_vec, scale=None):
-        scale = cfg.amplitude_scale if scale is None else scale
-        a_road, a_ind, a_dens, a_elev, a_slope, a_fol, l_road, l_ind, l_fol = vec
-        return {
-            "road": scale * a_road * np.exp(-fn["d_road"] / l_road),
-            "industrial": scale * a_ind * np.exp(-fn["d_ind"] / l_ind),
-            "density": scale * a_dens * fn["dens"],
-            "elevation": -scale * a_elev * fn["elev"],
-            "slope": -scale * a_slope * fn["slope"],
-            "foliage": -scale * a_fol * np.exp(-fn["d_fol"] / l_fol),
-        }
-
-    def factor_from(fn, vec=base_vec):
-        return np.clip(1.0 + sum(terms_from(fn, vec).values()), 0.0, None)
-
-    fn_g = normalise(raw_g)
+          {k: tuple(round(float(x), 2) for x in v)
+           for k, v in prior.norms.items()})
+    fn_g = prior.normalise(raw_g)
 
     sx, sy = to_utm.transform([cfg.moepp_lon], [cfg.moepp_lat])
     raw_s = raw_features(sx, sy)
-    fn_s = normalise(raw_s)
-    f_station = float(factor_from(fn_s)[0])
+    fn_s = prior.normalise(raw_s)
+    f_station = float(prior.factor(fn_s)[0])
     print(f"Spatial factor at the MOEPP station: {f_station:.3f}")
 
     # candidates
@@ -446,31 +398,30 @@ def build_surface(cfg):
         raw_c["elev"] = cand["elevation"].values.astype(float)
         print("WARNING: candidate elevation from the CSV (FABDEM) is normalized "
               "with DEM-raster constants; results are not on the same scale as the map.")
-    fn_c = normalise(raw_c)
+    fn_c = prior.normalise(raw_c)
 
     return dict(
         utm=utm, to_utm=to_utm, raw_features=raw_features,
         roads=roads, industrial=industrial, buildings=buildings,
         foliage=foliage, lon_v=lon_v, lat_v=lat_v, lon_g=lon_g, lat_g=lat_g,
         grid_shape=grid_shape, inside=inside, raw_g=raw_g, raw_c=raw_c,
-        raw_s=raw_s, norms=norms, fill=fill, normalise=normalise,
+        raw_s=raw_s, prior=prior,
         fn_g=fn_g, fn_c=fn_c, fn_s=fn_s, f_station=f_station,
-        par_names=param_names, base_vec=base_vec,
-        terms_from=terms_from, factor_from=factor_from,
         cand=cand, cx=cx, cy=cy, sx=sx, sy=sy,
     )
 
 
 def candidate_surface(surface, cfg, pm_station_obs, baselines):
-    fn_c, fn_g = surface["fn_c"], surface["fn_g"]
-    terms_c = surface["terms_from"](fn_c)
-    factor_c = surface["factor_from"](fn_c)
-    base_annual = (pm_station_obs / surface["f_station"]
+    fn_c, fn_g, prior = surface["fn_c"], surface["fn_g"], surface["prior"]
+    terms_c = prior.terms(fn_c)
+    factor_c = prior.factor(fn_c)
+    base_annual = (prior_lib.station_baseline(prior, surface["fn_s"],
+                                              pm_station_obs)
                    if cfg.anchor_to_station else baselines["Annual"])
     pm_c = base_annual * factor_c
 
-    terms_g = surface["terms_from"](fn_g)
-    factor_g = surface["factor_from"](fn_g)
+    terms_g = prior.terms(fn_g)
+    factor_g = prior.factor(fn_g)
     pm_g = np.full(surface["grid_shape"][0] * surface["grid_shape"][1], np.nan)
     pm_g[surface["inside"]] = base_annual * factor_g
     pm_grid = pm_g.reshape(surface["grid_shape"])
@@ -497,61 +448,14 @@ def candidate_surface(surface, cfg, pm_station_obs, baselines):
 
 
 def robustness(surface, cfg, pm_station_obs, baselines):
-    from scipy.stats import rankdata
-
-    rng = np.random.default_rng(cfg.rng_seed)
-    fn_c, fn_g = surface["fn_c"], surface["fn_g"]
-    base_vec = surface["base_vec"]
-    factor_from = surface["factor_from"]
-    pm_station_obs = pm_station_obs
-
-    def pm_candidates(vec):
-        f_c = factor_from(fn_c, vec)
-        base = (pm_station_obs / float(factor_from(surface["fn_s"], vec)[0])
-                if cfg.anchor_to_station else baselines["Annual"])
-        return base * f_c
-
-    sub = rng.choice(len(surface["fn_g"]["d_road"]),
-                     size=min(5000, len(surface["fn_g"]["d_road"])),
-                     replace=False)
-    fn_g_sub = {k: v[sub] for k, v in fn_g.items()}
-
-    def rho(a, b):
-        return float(np.corrcoef(rankdata(a), rankdata(b))[0, 1])
-
-    pm0 = pm_candidates(base_vec)
-    f0_sub = factor_from(fn_g_sub, base_vec)
-    q0 = np.quantile(pm0, cfg.hotspot_quantile)
-    hot0 = pm0 >= q0
-
-    oat = []
-    for i, name in enumerate(surface["par_names"]):
-        row = {"parameter": name}
-        for lab, mult in (("x0.5", 1 - cfg.perturb), ("x1.5", 1 + cfg.perturb)):
-            v = base_vec.copy()
-            v[i] *= mult
-            row[f"rho candidates {lab}"] = round(rho(pm0, pm_candidates(v)), 3)
-            row[f"rho grid {lab}"] = round(
-                rho(f0_sub, factor_from(fn_g_sub, v)), 3)
-        row["min rho"] = min(row[k] for k in row if k.startswith("rho"))
-        oat.append(row)
-    oat_df = pd.DataFrame(oat).sort_values("min rho").set_index("parameter")
-
-    mult = rng.uniform(1 - cfg.perturb, 1 + cfg.perturb,
-                       size=(cfg.n_draws, len(base_vec)))
-    rho_c = np.zeros(cfg.n_draws)
-    rho_g = np.zeros(cfg.n_draws)
-    hot_count = np.zeros(len(surface["cand"]))
-    pm_draws = np.zeros((cfg.n_draws, len(surface["cand"])))
-    for d in range(cfg.n_draws):
-        v = base_vec * mult[d]
-        p = pm_candidates(v)
-        pm_draws[d] = p
-        rho_c[d] = rho(pm0, p)
-        rho_g[d] = rho(f0_sub, factor_from(fn_g_sub, v))
-        hot_count += (p >= np.quantile(p, cfg.hotspot_quantile))
-    hot_prob = hot_count / cfg.n_draws
-    pm_p05, pm_p95 = np.percentile(pm_draws, 5, axis=0), np.percentile(pm_draws, 95, axis=0)
+    anchor = (dict(station=surface["fn_s"], station_mean=pm_station_obs)
+              if cfg.anchor_to_station else dict(base=baselines["Annual"]))
+    rr = prior_lib.robustness(
+        surface["prior"], surface["fn_c"], grid=surface["fn_g"],
+        quantile=cfg.hotspot_quantile, n_draws=cfg.n_draws,
+        perturb=cfg.perturb, seed=cfg.rng_seed, **anchor)
+    rho_c, rho_g = rr["rho_c"], rr["rho_g"]
+    hot0, hot_prob = rr["hot0"], rr["hot_prob"]
 
     print("\n=== 1,000-draw joint perturbation "
           "(each parameter x U(0.5, 1.5)) ===")
@@ -561,17 +465,13 @@ def robustness(surface, cfg, pm_station_obs, baselines):
     print(f"City-grid ranking: median rho = {np.median(rho_g):.3f}, "
           f"min = {rho_g.min():.3f}, 5th percentile = "
           f"{np.percentile(rho_g, 5):.3f}")
-    stable = hot0 & (hot_prob >= 0.90)
     print(f"Hotspot candidates (top {int((1 - cfg.hotspot_quantile) * 100)}%): "
           f"{int(hot0.sum())}; remain hotspots in >=90% of draws: "
-          f"{int(stable.sum())}; in >=50%: "
+          f"{int(rr['stable'].sum())}; in >=50%: "
           f"{int((hot0 & (hot_prob >= 0.5)).sum())}")
-    print(f"Most influential parameter (lowest rho): {oat_df.index[0]}")
+    print(f"Most influential parameter (lowest rho): {rr['oat'].index[0]}")
 
-    return dict(rng=rng, pm0=pm0, hot0=hot0, q0=q0, oat=oat_df,
-                rho_c=rho_c, rho_g=rho_g, hot_prob=hot_prob,
-                pm_p05=pm_p05, pm_p95=pm_p95, stable=stable,
-                pm_draws=pm_draws)
+    return rr
 
 
 def community_validation(surface, cfg, pm_series):
@@ -626,11 +526,12 @@ def community_validation(surface, cfg, pm_series):
         lat_s = lon_s = None
     if lat_s is not None:
         ux, uy = surface["to_utm"].transform([lon_s], [lat_s])
-        fn_cs = surface["normalise"](surface["raw_features"](ux, uy))
-        f_cs = float(surface["factor_from"](fn_cs)[0])
+        prior = surface["prior"]
+        fn_cs = prior.normalise(surface["raw_features"](ux, uy))
+        f_cs = float(prior.factor(fn_cs)[0])
         ratio_map = f_cs / surface["f_station"]
-        t_cs = sum(surface["terms_from"](fn_cs).values())[0]
-        t_st = sum(surface["terms_from"](surface["fn_s"]).values())[0]
+        t_cs = sum(prior.terms(fn_cs).values())[0]
+        t_st = sum(prior.terms(surface["fn_s"]).values())[0]
         community.update({"lat": lat_s, "lon": lon_s, "map_ratio": ratio_map})
         print(f"Sensor location ({lat_s:.5f}, {lon_s:.5f}); "
               f"map-predicted ratio sensor/station = {ratio_map:.2f} "
@@ -906,7 +807,7 @@ def run_pm_map(cfg, out_dir: str | None = None, make_plots: bool = True):
                     "station_factor": surface["f_station"],
                     "base_annual": pm["base_annual"],
                     "norms": {k: [float(x) for x in v]
-                              for k, v in surface["norms"].items()}},
+                              for k, v in surface["prior"].norms.items()}},
         "robustness": {
             "n_draws": cfg.n_draws,
             "rho_candidates_median": float(np.median(rr["rho_c"])),

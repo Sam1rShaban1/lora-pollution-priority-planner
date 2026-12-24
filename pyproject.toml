@@ -4,19 +4,25 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aqlora"
-version = "1.2.0"
+version = "2.0.0"
 description = "Pollution-priority-aware LoRaWAN gateway placement from open data"
 license = {text = "MIT"}
 authors = [{name = "Samir Shabani"}, {name = "Mennan Selimi"}]
 requires-python = ">=3.10"
+# The library core: prior.py and joint.py, plus reading configurations.
 dependencies = [
-  "numpy>=1.24", "pandas>=2.0", "scipy>=1.10", "geopandas>=0.14",
-  "shapely>=2.0", "osmnx>=1.9", "requests", "Pillow", "pymoo>=0.6,<0.7",
-  "xgboost>=2.0", "scikit-learn>=1.3", "pyyaml", "matplotlib",
-  "rasterio>=1.3", "pyproj>=3.5", "contextily>=1.5",
+  "numpy>=1.24", "pandas>=2.0", "scipy>=1.10", "shapely>=2.0",
+  "pymoo>=0.6,<0.7", "pyyaml",
 ]
 
 [project.optional-dependencies]
+# Reading rasters and vector files, and fetching open data for a new city.
+geo = ["geopandas>=0.14", "osmnx>=1.9", "rasterio>=1.3", "pyproj>=3.5",
+       "requests", "Pillow"]
+# The paper's weather/PM2.5 model.
+weather = ["xgboost>=2.0", "scikit-learn>=1.3"]
+plots = ["matplotlib", "contextily>=1.5"]
+all = ["aqlora[geo,weather,plots]"]
 notebooks = ["nbclient>=0.10", "nbformat>=5.9", "jupyter>=1.0"]
 test = ["pytest>=8"]
 
